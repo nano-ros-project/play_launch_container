@@ -10,6 +10,7 @@
 #include "play_launch_container/child_environment.hpp"
 
 using play_launch_container::child_environment;
+using play_launch_container::fds_to_drop;
 using play_launch_container::parse_ring;
 
 namespace
@@ -35,6 +36,7 @@ const std::vector<std::string> kContainer = {
   "PLAY_LAUNCH_INTERCEPTION_EVENT_FD=8",
   "PLAY_LAUNCH_INTERCEPTION_MEMBER=/control/control_container",
   "PLAY_LAUNCH_INTERCEPTION_SHM_FD_X=keep",
+  "PLAY_LAUNCH_INTERCEPTION_CHILD_RINGS=21,22;23,24",
 };
 
 }  // namespace
@@ -82,4 +84,13 @@ TEST(ChildEnvironment, a_ring_is_two_numbers)
   EXPECT_FALSE(parse_ring("3,", s, e));
   EXPECT_FALSE(parse_ring("-3,4", s, e));
   EXPECT_FALSE(parse_ring("3,4,5", s, e));
+}
+
+// play_launch #423: a composable keeps its own ring's fds across exec and no
+// other ring's: not the container's, not its siblings'.
+TEST(ChildEnvironment, a_composable_keeps_only_its_own_ring_fds)
+{
+  EXPECT_EQ(fds_to_drop("7", "8", "21,22;23,24", "21,22"), (std::vector<int>{7, 8, 23, 24}));
+  EXPECT_EQ(fds_to_drop("7", "8", "21,22;23,24", ""), (std::vector<int>{7, 8, 21, 22, 23, 24}));
+  EXPECT_EQ(fds_to_drop(nullptr, nullptr, nullptr, ""), (std::vector<int>{}));
 }
