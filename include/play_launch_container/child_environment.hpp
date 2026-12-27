@@ -21,6 +21,10 @@ inline constexpr const char * kInterceptionMemberArg = "play_launch.interception
 inline constexpr const char * kShmFdVar = "PLAY_LAUNCH_INTERCEPTION_SHM_FD";
 inline constexpr const char * kEventFdVar = "PLAY_LAUNCH_INTERCEPTION_EVENT_FD";
 inline constexpr const char * kMemberVar = "PLAY_LAUNCH_INTERCEPTION_MEMBER";
+/// This container's composables' rings, `"<shm>,<event>;..."` (play_launch
+/// #423): inherited by the container, each kept across `exec` only by the
+/// composable it is for.
+inline constexpr const char * kChildRingsVar = "PLAY_LAUNCH_INTERCEPTION_CHILD_RINGS";
 
 /// Parses `"<shm_fd>,<event_fd>"`; false unless both are non-negative ints.
 inline bool parse_ring(const std::string & ring, int & shm_fd, int & event_fd)
@@ -46,6 +50,59 @@ inline bool parse_ring(const std::string & ring, int & shm_fd, int & event_fd)
   return number(ring.substr(0, comma), shm_fd) && number(ring.substr(comma + 1), event_fd);
 }
 
+/// The non-negative numbers in `text`, separated by `,` or `;`.
+inline std::vector<int> parse_fds(const char * text)
+{
+  std::vector<int> fds;
+  if (!text) {
+    return fds;
+  }
+  int v = -1;
+  for (const char * c = text;; ++c) {
+    if (*c >= '0' && *c <= '9') {
+      v = (v < 0 ? 0 : v * 10) + (*c - '0');
+      if (v > 99999999) {
+        return {};
+      }
+    } else {
+      if (v >= 0) {
+        fds.push_back(v);
+      }
+      v = -1;
+      if (*c == '\0') {
+        break;
+      }
+    }
+  }
+  return fds;
+}
+
+/// The interception fds a forked composable must not keep across `exec`
+/// (play_launch #423): the container's own ring and its other composables',
+/// every one but the composable's own `ring`. Its own stays open, as
+/// play_launch left it for the container.
+inline std::vector<int> fds_to_drop(
+  const char * own_shm, const char * own_event, const char * child_rings, const std::string & ring)
+{
+  std::vector<int> all = parse_fds(own_shm);
+  for (int fd : parse_fds(own_event)) {
+    all.push_back(fd);
+  }
+  for (int fd : parse_fds(child_rings)) {
+    all.push_back(fd);
+  }
+  int shm_fd = -1;
+  int event_fd = -1;
+  parse_ring(ring, shm_fd, event_fd);
+  std::vector<int> drop;
+  for (int fd : all) {
+    if (fd != shm_fd && fd != event_fd) {
+      drop.push_back(fd);
+    }
+  }
+  return drop;
+}
+
 /// The environment a forked composable is started with: this process's
 /// `parent`, with the interception ring replaced by the composable's own.
 ///
@@ -67,7 +124,7 @@ inline std::vector<std::string> child_environment(
   const bool own_ring = parse_ring(ring, shm_fd, event_fd);
   std::vector<std::string> env;
   for (char * const * e = parent; e && *e; ++e) {
-    if (is(*e, kShmFdVar) || is(*e, kEventFdVar)) {
+    if (is(*e, kShmFdVar) || is(*e, kEventFdVar) || is(*e, kChildRingsVar)) {
       continue;
     }
     if (!member.empty() && is(*e, kMemberVar)) {

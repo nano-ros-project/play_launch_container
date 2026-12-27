@@ -824,6 +824,10 @@ CloneIsolatedComponentManager::ChildInfo CloneIsolatedComponentManager::spawn_ch
     c_envp.push_back(e.data());
   }
   c_envp.push_back(nullptr);
+  // play_launch #423: every interception fd but the composable's own is
+  // marked close-on-exec in the child, so it keeps only its own ring.
+  const std::vector<int> ring_fds_to_drop =
+    fds_to_drop(getenv(kShmFdVar), getenv(kEventFdVar), getenv(kChildRingsVar), interception_ring);
 
   // Rendered before the fork: the child of a multi-threaded process may only
   // make async-signal-safe calls, so it gets a path and a message ready made.
@@ -884,6 +888,10 @@ CloneIsolatedComponentManager::ChildInfo CloneIsolatedComponentManager::spawn_ch
         }
         _exit(126);
       }
+    }
+
+    for (int fd : ring_fds_to_drop) {
+      fcntl(fd, F_SETFD, FD_CLOEXEC);
     }
 
     // Redirect stdout/stderr to per-node log files if log_dir is set
