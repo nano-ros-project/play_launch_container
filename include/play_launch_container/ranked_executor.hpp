@@ -134,6 +134,9 @@ public:
   void add_node(Node node, bool notify = true) override;
   void remove_node(Node node, bool notify = true) override;
   void spin() override;
+  /// How often the timer alarm rang: never for a timer on simulated time,
+  /// which only `/clock` moves.
+  int64_t alarm_rings() const { return alarm_ ? alarm_->rings() : 0; }
 
 private:
   struct Entry
