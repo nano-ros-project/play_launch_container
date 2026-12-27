@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "play_launch_container/ranked_executor.hpp"
+#include "rcl/version.h"
 #include "rcl_interfaces/msg/parameter.hpp"
 #include "rcl_interfaces/srv/list_parameters.hpp"
 
@@ -228,7 +229,16 @@ TEST_F(Ranked, a_timer_on_simulated_time_does_not_keep_it_awake)
   exec.cancel();
   spin.join();
   EXPECT_EQ(ran, 0);
+  // Our alarm leaves a timer on simulated time alone, on every distribution.
+  EXPECT_EQ(exec.alarm_rings(), 0);
+  // rcl before 9.2.1 (Humble, Iron) takes a ROS-time timer's time until its
+  // next call as the wait's timeout even while simulated time stands still
+  // (rcl's wait.c, "TODO(sloretz) fix spurious wake-ups"), so a 1 us timer
+  // wakes the executor all the time there. ros2/rcl#1146 fixed it, from 9.2.1
+  // (Jazzy) on, and only there is the thread quiet (play_launch #414).
+#if RCL_VERSION_MAJOR * 10000 + RCL_VERSION_MINOR * 100 + RCL_VERSION_PATCH >= 90201
   EXPECT_LT(cpu.tv_sec * 1000 + cpu.tv_nsec / 1000000, 100);
+#endif
   exec.remove_node(node);
 }
 
