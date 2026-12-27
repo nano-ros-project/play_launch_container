@@ -38,6 +38,8 @@
 #include <thread>
 #include <utility>
 
+#include "play_launch_container/child_environment.hpp"
+
 namespace play_launch_container
 {
 
@@ -685,6 +687,9 @@ CloneIsolatedComponentManager::ChildInfo CloneIsolatedComponentManager::spawn_ch
   // composables share a process and upstream `ComponentManager` reads it
   // straight from the LoadNode request without our involvement.
   std::string log_dir;
+  // play_launch #421: this composable's own interception ring and name.
+  std::string interception_ring;
+  std::string interception_member;
   // play_launch #49: the cgroup leaf this composable starts in, made by the
   // supervisor under the container's own group. Empty: the container's.
   std::string cgroup_leaf;
@@ -721,6 +726,14 @@ CloneIsolatedComponentManager::ChildInfo CloneIsolatedComponentManager::spawn_ch
       extra.name == "play_launch.cgroup" &&
       extra.value.type == rcl_interfaces::msg::ParameterType::PARAMETER_STRING) {
       cgroup_leaf = extra.value.string_value;
+    } else if (
+      extra.name == kInterceptionRingArg &&
+      extra.value.type == rcl_interfaces::msg::ParameterType::PARAMETER_STRING) {
+      interception_ring = extra.value.string_value;
+    } else if (
+      extra.name == kInterceptionMemberArg &&
+      extra.value.type == rcl_interfaces::msg::ParameterType::PARAMETER_STRING) {
+      interception_member = extra.value.string_value;
     } else if (
       extra.name == "executor_threads" &&
       extra.value.type == rcl_interfaces::msg::ParameterType::PARAMETER_INTEGER &&
@@ -799,6 +812,18 @@ CloneIsolatedComponentManager::ChildInfo CloneIsolatedComponentManager::spawn_ch
     c_argv.push_back(a.data());
   }
   c_argv.push_back(nullptr);
+
+  // play_launch #421: the child's environment, with the container's
+  // interception ring replaced by the composable's own (or by none: one ring
+  // takes one writer). Built here, since the child may only make
+  // async-signal-safe calls.
+  std::vector<std::string> child_env =
+    child_environment(environ, interception_ring, interception_member);
+  std::vector<char *> c_envp;
+  for (auto & e : child_env) {
+    c_envp.push_back(e.data());
+  }
+  c_envp.push_back(nullptr);
 
   // Rendered before the fork: the child of a multi-threaded process may only
   // make async-signal-safe calls, so it gets a path and a message ready made.
@@ -880,10 +905,10 @@ CloneIsolatedComponentManager::ChildInfo CloneIsolatedComponentManager::spawn_ch
     // The write end (pipefd[1]) must NOT be close-on-exec since component_node
     // reads the fd number from --ready-fd.  pipe() fds are not CLOEXEC by default.
 
-    execvp(c_argv[0], c_argv.data());
+    execvpe(c_argv[0], c_argv.data(), c_envp.data());
 
     // If exec fails, write error to pipe and exit
-    std::string err = "ERR execvp failed: " + std::string(std::strerror(errno));
+    std::string err = "ERR execvpe failed: " + std::string(std::strerror(errno));
     err += "\n";
     if (write(pipefd[1], err.data(), err.size()) < 0) {
       // Suppress warn_unused_result; best-effort write before _exit
