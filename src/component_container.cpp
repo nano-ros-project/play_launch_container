@@ -27,6 +27,7 @@
 #include "play_launch_container/control_channel.hpp"
 #include "play_launch_container/dedicated_executor_component_manager.hpp"
 #include "play_launch_container/observable_component_manager.hpp"
+#include "play_launch_container/pinned_executor.hpp"
 #include "play_launch_container/ranked_executor.hpp"
 #include "rclcpp/rclcpp.hpp"
 
@@ -180,8 +181,24 @@ int main(int argc, char * argv[])
 
   // Create executor
   std::shared_ptr<rclcpp::Executor> exec;
+  // play_launch #522: the composables share this executor only when no
+  // manager gives each its own, and only there do pinned workers run them.
+  const bool shared_executor = !use_isolated && !use_clone_vm && !use_dedicated;
+  bool pinned = false;
   if (use_multi_threaded) {
-    exec = std::make_shared<rclcpp::executors::MultiThreadedExecutor>();
+    if (shared_executor) {
+      exec = play_launch_container::make_pinned_executor();
+      pinned = exec != nullptr;
+    } else if (std::getenv(play_launch_container::kExecutorCpusEnv) != nullptr) {
+      std::fprintf(
+        stderr,
+        "play_launch_container: %s is ignored: each composable has an executor of its "
+        "own here\n",
+        play_launch_container::kExecutorCpusEnv);
+    }
+    if (!exec) {
+      exec = std::make_shared<rclcpp::executors::MultiThreadedExecutor>();
+    }
   } else {
     // The composables run on this executor only here; the other managers give
     // each one its own, which asks for its node's ranks.
@@ -225,7 +242,9 @@ int main(int argc, char * argv[])
   node->set_control_channel(control);
 
   // Handle thread_num parameter for MT mode
-  if (use_multi_threaded && node->has_parameter("thread_num")) {
+  // A pinned executor has one worker per CPU it was given, whatever
+  // thread_num says.
+  if (use_multi_threaded && !pinned && node->has_parameter("thread_num")) {
     const auto thread_num = node->get_parameter("thread_num").as_int();
     exec = std::make_shared<rclcpp::executors::MultiThreadedExecutor>(
       rclcpp::ExecutorOptions{}, thread_num);

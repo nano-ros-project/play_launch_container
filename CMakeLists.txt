@@ -19,7 +19,8 @@ add_library(observable_component_manager SHARED
   src/clone_vm_component_manager.cpp
   src/control_channel.cpp
   src/control_json.cpp
-  src/ranked_executor.cpp)
+  src/ranked_executor.cpp
+  src/pinned_executor.cpp)
 target_include_directories(observable_component_manager PUBLIC
   "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
   "$<INSTALL_INTERFACE:include/${PROJECT_NAME}>")
@@ -51,6 +52,10 @@ if(BUILD_TESTING)
     ament_add_gtest(test_child_environment test/test_child_environment.cpp)
     if(TARGET test_child_environment)
       target_include_directories(test_child_environment PRIVATE include)
+    endif()
+    ament_add_gtest(test_pinned_executor test/test_pinned_executor.cpp)
+    if(TARGET test_pinned_executor)
+      target_link_libraries(test_pinned_executor observable_component_manager)
     endif()
     ament_add_gtest(test_ranked_executor test/test_ranked_executor.cpp)
     if(TARGET test_ranked_executor)
