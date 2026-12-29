@@ -5,6 +5,7 @@
 
 #include <pthread.h>
 #include <sched.h>
+#include <unistd.h>
 
 #include <cerrno>
 #include <cstdio>
@@ -69,19 +70,34 @@ void PinnedExecutor::stop(Exclusive & e)
 
 void PinnedExecutor::lower_self()
 {
-  // #572: this thread is cloned from one at the container's priority, and
-  // inherits it. Until play_launch applies the priority below (on seeing the
-  // thread), it would run beside the pinned workers at their level and delay
-  // them. Lowering one's own priority needs no privilege, so it is done here
-  // first. A thread not at a fixed priority, or at 1, is left as it is.
+  // #572: this thread is cloned from one at the container's priority, or
+  // from another exclusive group's thread (the container node's own group
+  // serves LoadNode), and inherits its priority. Until play_launch applies
+  // the priority below the workers (on seeing the thread), it would run
+  // beside them at their level and delay them. So it takes that priority
+  // itself, first: the main thread's, which is a pinned worker at the
+  // container's, minus one. Lowering one's own priority needs no privilege.
+  // A thread not at a fixed priority, or a main thread at 1 or not at a
+  // fixed priority, is left as it is.
   int policy = 0;
-  sched_param param{};
-  if (pthread_getschedparam(pthread_self(), &policy, &param) != 0) {
+  sched_param own{};
+  if (pthread_getschedparam(pthread_self(), &policy, &own) != 0) {
     return;
   }
-  if ((policy == SCHED_FIFO || policy == SCHED_RR) && param.sched_priority > 1) {
-    param.sched_priority -= 1;
-    pthread_setschedparam(pthread_self(), policy, &param);
+  // The thread whose id is the process's: `sched_*(0)` would be this one.
+  const pid_t main_thread = getpid();
+  const int main_policy = sched_getscheduler(main_thread);
+  sched_param main{};
+  if (
+    (policy != SCHED_FIFO && policy != SCHED_RR) ||
+    (main_policy != SCHED_FIFO && main_policy != SCHED_RR) ||
+    sched_getparam(main_thread, &main) != 0 || main.sched_priority <= 1) {
+    return;
+  }
+  sched_param below{};
+  below.sched_priority = main.sched_priority - 1;
+  if (own.sched_priority > below.sched_priority) {
+    pthread_setschedparam(pthread_self(), policy, &below);
   }
 }
 

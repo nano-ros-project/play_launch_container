@@ -121,8 +121,9 @@ private:
   static void stop(Exclusive & e);
 
 public:
-  /// Lowers the calling thread one priority where it runs at a fixed
-  /// priority above 1 (#572): an exclusive group's thread, as it starts.
+  /// Puts the calling thread one fixed priority below the main thread, a
+  /// pinned worker, where both run at a fixed priority and the main thread's
+  /// is above 1 (#572): an exclusive group's thread, as it starts.
   static void lower_self();
 
 private:
