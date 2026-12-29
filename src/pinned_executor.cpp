@@ -67,6 +67,24 @@ void PinnedExecutor::stop(Exclusive & e)
   }
 }
 
+void PinnedExecutor::lower_self()
+{
+  // #572: this thread is cloned from one at the container's priority, and
+  // inherits it. Until play_launch applies the priority below (on seeing the
+  // thread), it would run beside the pinned workers at their level and delay
+  // them. Lowering one's own priority needs no privilege, so it is done here
+  // first. A thread not at a fixed priority, or at 1, is left as it is.
+  int policy = 0;
+  sched_param param{};
+  if (pthread_getschedparam(pthread_self(), &policy, &param) != 0) {
+    return;
+  }
+  if ((policy == SCHED_FIFO || policy == SCHED_RR) && param.sched_priority > 1) {
+    param.sched_priority -= 1;
+    pthread_setschedparam(pthread_self(), policy, &param);
+  }
+}
+
 // #572: a mutually exclusive group of two or more callbacks is given to an
 // executor of its own first. rclcpp's `add_node` skips a group another
 // executor holds, so the rest of the node enters the pool as before.
@@ -110,6 +128,7 @@ void PinnedExecutor::add_node(
     const std::vector<int> cpus = cpus_;
     e.thread = std::thread([executor, stopped, cpus, name]() {
       pthread_setname_np(pthread_self(), name.substr(0, 15).c_str());
+      lower_self();
       cpu_set_t set;
       CPU_ZERO(&set);
       for (int c : cpus) {
