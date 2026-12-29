@@ -11,6 +11,7 @@
 #include <thread>
 #include <vector>
 
+#include "play_launch_container/fair_dispatch.hpp"
 #include "rclcpp/executors/multi_threaded_executor.hpp"
 #include "rclcpp/executors/single_threaded_executor.hpp"
 
@@ -27,6 +28,11 @@ inline constexpr const char * kExecutorCpusEnv = "PLAY_LAUNCH_EXECUTOR_CPUS";
 /// the pool (play_launch #572). play_launch gives such threads the
 /// container's priority minus one.
 inline constexpr const char * kExclusiveThreadPrefix = "pl-excl-";
+
+/// Set to `pool`, a mutually exclusive group of two or more callbacks stays
+/// in the pool, which the fair dispatch keeps from starving (#572); unset,
+/// such a group runs on a thread of its own, as before.
+inline constexpr const char * kExecutorGroupsEnv = "PLAY_LAUNCH_EXECUTOR_GROUPS";
 
 /// `MultiThreadedExecutor` with one worker per CPU it is given, each pinned
 /// alone to its CPU before it takes its first callback. rclcpp's own spins
@@ -45,10 +51,19 @@ inline constexpr const char * kExclusiveThreadPrefix = "pl-excl-";
 /// a node keeps a callback in the pool by giving it a group of its own
 /// (reentrant, or mutually exclusive with one callback). A group a node
 /// creates after it is added goes to the pool as rclcpp adds it.
+///
+/// The workers dispatch by the rule of rclcpp#2702 (rclcpp#3417 on Humble):
+/// a ready entity that a busy member of its own mutually exclusive group
+/// blocks is remembered, in the order of its skip, and runs before any other
+/// entity of its group once the group is free. A ready entity of a free group
+/// is then never left waiting while a worker waits for work (#572). With
+/// `groups_in_pool`, a group of two or more stays in the pool.
 class PinnedExecutor : public rclcpp::executors::MultiThreadedExecutor
 {
 public:
-  explicit PinnedExecutor(std::vector<int> cpus);
+  /// `fair = false` is rclcpp's own pick, for the tests that show what the
+  /// fair one prevents.
+  explicit PinnedExecutor(std::vector<int> cpus, bool groups_in_pool = false, bool fair = true);
   ~PinnedExecutor() override;
 
   void spin() override;
@@ -59,6 +74,10 @@ public:
   void remove_node(
     rclcpp::node_interfaces::NodeBaseInterface::SharedPtr node_ptr, bool notify = true) override;
   void remove_node(std::shared_ptr<rclcpp::Node> node_ptr, bool notify = true) override;
+
+  /// Records each worker's steps in `trace` from now on; `nullptr` stops.
+  /// The trace must outlive the spin.
+  void set_trace(DispatchTrace * trace) { trace_.store(trace); }
 
   /// How many callbacks `group` holds now.
   static size_t callbacks_in(const rclcpp::CallbackGroup & group);
@@ -127,6 +146,22 @@ public:
   static void lower_self();
 
 private:
+  /// A worker's loop: rclcpp's `MultiThreadedExecutor::run`, with the fair
+  /// pick and the trace.
+  void work(uint32_t worker);
+  /// The next ready entity by the fair rule, or false.
+  bool next_ready(rclcpp::AnyExecutable & any);
+  void record(DispatchEvent::Kind kind, const rclcpp::AnyExecutable * any = nullptr);
+
+  std::atomic<DispatchTrace *> trace_{nullptr};
+  /// Held while a worker picks or waits, as rclcpp's `wait_mutex_`.
+  std::mutex work_mutex_;
+#ifdef PLAY_LAUNCH_DISPATCH_BY_WAIT_RESULT
+  struct Blocked;
+  std::unique_ptr<Blocked> blocked_;
+#endif
+  bool groups_in_pool_;
+  bool fair_;
   std::vector<int> cpus_;
   mutable std::mutex exclusive_mutex_;
   std::vector<Exclusive> exclusive_;
