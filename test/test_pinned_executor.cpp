@@ -229,11 +229,10 @@ TEST_F(Pinned, EachExclusiveGroupOfSeveralGetsAThread)
     PinnedExecutor::callbacks_in(*node->get_node_base_interface()->get_default_callback_group()),
     2u);
   auto group = node->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
-  auto a = node->create_wall_timer(
-    2ms, []() {}, group);
+  auto noop = []() {};
+  auto a = node->create_wall_timer(2ms, noop, group);
   EXPECT_EQ(PinnedExecutor::callbacks_in(*group), 1u);
-  auto b = node->create_wall_timer(
-    2ms, []() {}, group);
+  auto b = node->create_wall_timer(2ms, noop, group);
   EXPECT_EQ(PinnedExecutor::callbacks_in(*group), 2u);
   exec->add_node(node);
   EXPECT_EQ(exec->exclusive_threads(), 2u);
