@@ -120,6 +120,13 @@ private:
   /// Stops and joins `e`'s thread.
   static void stop(Exclusive & e);
 
+public:
+  /// Puts the calling thread one fixed priority below the main thread, a
+  /// pinned worker, where both run at a fixed priority and the main thread's
+  /// is above 1 (#572): an exclusive group's thread, as it starts.
+  static void lower_self();
+
+private:
   std::vector<int> cpus_;
   mutable std::mutex exclusive_mutex_;
   std::vector<Exclusive> exclusive_;

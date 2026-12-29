@@ -240,3 +240,35 @@ TEST_F(Pinned, EachExclusiveGroupOfSeveralGetsAThread)
   exec->remove_node(node);
   EXPECT_EQ(exec->exclusive_threads(), 0u);
 }
+
+/// #572: a thread that lowers itself goes to one fixed priority below the
+/// main thread, with no privilege, from the main thread's priority or above
+/// it; one not at a fixed priority is left as it is.
+TEST_F(Pinned, AThreadLowersItselfBelowTheMainThread)
+{
+  sched_param param{};
+  param.sched_priority = 10;
+  if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &param) != 0) {
+    GTEST_SKIP() << "cannot set SCHED_FIFO here (no CAP_SYS_NICE)";
+  }
+  for (int start : {10, 9}) {
+    std::thread t([start]() {
+      sched_param p{};
+      p.sched_priority = start;
+      pthread_setschedparam(pthread_self(), SCHED_FIFO, &p);
+      PinnedExecutor::lower_self();
+      int policy = 0;
+      pthread_getschedparam(pthread_self(), &policy, &p);
+      EXPECT_EQ(policy, SCHED_FIFO);
+      EXPECT_EQ(p.sched_priority, 9) << "from " << start;
+    });
+    t.join();
+  }
+  param.sched_priority = 0;
+  pthread_setschedparam(pthread_self(), SCHED_OTHER, &param);
+  std::thread other([]() {
+    PinnedExecutor::lower_self();
+    EXPECT_EQ(sched_getscheduler(0), SCHED_OTHER);
+  });
+  other.join();
+}
