@@ -18,6 +18,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cinttypes>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -196,10 +198,10 @@ TEST_F(FairDispatch, TwoTimersOfOneGroupBothRun)
         exec->cancel();
       }
     };
-    auto a = node->create_wall_timer(
-      5ms, [&]() { tick(one); }, group);
-    auto b = node->create_wall_timer(
-      5ms, [&]() { tick(two); }, group);
+    auto tick_one = [&]() { tick(one); };
+    auto tick_two = [&]() { tick(two); };
+    auto a = node->create_wall_timer(5ms, tick_one, group);
+    auto b = node->create_wall_timer(5ms, tick_two, group);
     exec->add_node(node);
     exec->spin();
     exec->remove_node(node);
@@ -253,8 +255,8 @@ TEST_F(FairDispatch, AVictimWaitsForAtMostTwoRunsOfItsSibling)
       taken.push_back(now());
     },
     in_group);
-  auto fast = node->create_wall_timer(
-    5ms, []() { std::this_thread::sleep_for(20ms); }, group);
+  auto sleep_20ms = []() { std::this_thread::sleep_for(20ms); };
+  auto fast = node->create_wall_timer(5ms, sleep_20ms, group);
   auto talker = std::make_shared<rclcpp::Node>("victim_talker");
   auto pub =
     talker->create_publisher<std_msgs::msg::Empty>("victim_topic", rclcpp::QoS(10).reliable());
@@ -517,8 +519,8 @@ TEST_F(FairDispatch, AWaitingWorkerLeavesNoStartableJobWaiting)
   // worker waited. A job that came while every worker was busy is as old as
   // that, so this is no property of the dispatch (ros-contract #208).
   std::fprintf(
-    stderr, "replay_jobs: stretch %lld ns, age %lld ns\n",
-    static_cast<long long>(seen.stretch.count()), static_cast<long long>(seen.age.count()));
+    stderr, "replay_jobs: stretch %" PRId64 " ns, age %" PRId64 " ns\n",
+    static_cast<int64_t>(seen.stretch.count()), static_cast<int64_t>(seen.age.count()));
   const auto w = wakes(events);
   EXPECT_LE(w.woke, 3 * w.taken + 1) << w.woke << " wakes for " << w.taken << " runs";
 }
