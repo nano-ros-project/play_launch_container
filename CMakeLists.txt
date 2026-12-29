@@ -20,7 +20,17 @@ add_library(observable_component_manager SHARED
   src/control_channel.cpp
   src/control_json.cpp
   src/ranked_executor.cpp
-  src/pinned_executor.cpp)
+  src/pinned_executor.cpp
+  src/fair_memory_strategy.cpp)
+# How the rclcpp built against picks the next ready entity (#572): Humble's
+# (16) through the memory strategy, later ones from the executor's wait result.
+if(rclcpp_VERSION VERSION_LESS 17)
+  target_compile_definitions(observable_component_manager PUBLIC
+    PLAY_LAUNCH_DISPATCH_BY_MEMORY_STRATEGY)
+else()
+  target_compile_definitions(observable_component_manager PUBLIC
+    PLAY_LAUNCH_DISPATCH_BY_WAIT_RESULT)
+endif()
 target_include_directories(observable_component_manager PUBLIC
   "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
   "$<INSTALL_INTERFACE:include/${PROJECT_NAME}>")
@@ -56,6 +66,14 @@ if(BUILD_TESTING)
     ament_add_gtest(test_pinned_executor test/test_pinned_executor.cpp)
     if(TARGET test_pinned_executor)
       target_link_libraries(test_pinned_executor observable_component_manager)
+    endif()
+    # #572: the dispatch PinnedExecutor states as work-conserving, against
+    # rclcpp's own as the control. Its timing allows a loaded host 2 ms.
+    find_package(std_msgs REQUIRED)
+    ament_add_gtest(test_fair_dispatch test/test_fair_dispatch.cpp TIMEOUT 120)
+    if(TARGET test_fair_dispatch)
+      target_link_libraries(test_fair_dispatch observable_component_manager
+        ${std_msgs_TARGETS})
     endif()
     ament_add_gtest(test_ranked_executor test/test_ranked_executor.cpp)
     if(TARGET test_ranked_executor)

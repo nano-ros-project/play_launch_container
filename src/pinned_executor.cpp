@@ -7,15 +7,19 @@
 #include <sched.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <list>
 #include <set>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
 #include <utility>
+#include <variant>
 
 #include "rclcpp/node.hpp"
 #include "rcpputils/scope_exit.hpp"
@@ -23,8 +27,54 @@
 namespace play_launch_container
 {
 
-PinnedExecutor::PinnedExecutor(std::vector<int> cpus)
-: rclcpp::executors::MultiThreadedExecutor(rclcpp::ExecutorOptions(), cpus.size()),
+namespace
+{
+thread_local uint32_t tls_worker = 0;
+
+rclcpp::ExecutorOptions fair_options(const std::atomic<DispatchTrace *> * trace, bool fair)
+{
+  rclcpp::ExecutorOptions options;
+#ifdef PLAY_LAUNCH_DISPATCH_BY_MEMORY_STRATEGY
+  if (fair) {
+    options.memory_strategy = make_fair_memory_strategy(trace);
+  }
+#else
+  (void)trace;
+  (void)fair;
+#endif
+  return options;
+}
+
+/// What names an entity in a trace: its rcl handle, or the waitable.
+const void * entity_of(const rclcpp::AnyExecutable & any)
+{
+  if (any.timer) {
+    return any.timer->get_timer_handle().get();
+  }
+  if (any.subscription) {
+    return any.subscription->get_subscription_handle().get();
+  }
+  if (any.service) {
+    return any.service->get_service_handle().get();
+  }
+  if (any.client) {
+    return any.client->get_client_handle().get();
+  }
+  return any.waitable.get();
+}
+}  // namespace
+
+uint32_t current_worker() { return tls_worker; }
+
+void set_current_worker(uint32_t worker) { tls_worker = worker; }
+
+PinnedExecutor::PinnedExecutor(std::vector<int> cpus, bool groups_in_pool, bool fair)
+: rclcpp::executors::MultiThreadedExecutor(fair_options(&trace_, fair), cpus.size()),
+#ifdef PLAY_LAUNCH_DISPATCH_BY_WAIT_RESULT
+  blocked_(std::make_unique<Blocked>()),
+#endif
+  groups_in_pool_(groups_in_pool),
+  fair_(fair),
   cpus_(std::move(cpus))
 {
   if (cpus_.empty()) {
@@ -109,9 +159,9 @@ void PinnedExecutor::add_node(
 {
   static std::atomic<int> next{0};
   std::vector<rclcpp::CallbackGroup::SharedPtr> groups;
-  node_ptr->for_each_callback_group([&groups](rclcpp::CallbackGroup::SharedPtr g) {
+  node_ptr->for_each_callback_group([this, &groups](rclcpp::CallbackGroup::SharedPtr g) {
     if (
-      g->type() == rclcpp::CallbackGroupType::MutuallyExclusive &&
+      !groups_in_pool_ && g->type() == rclcpp::CallbackGroupType::MutuallyExclusive &&
       g->automatically_add_to_executor_with_node() &&
       !g->get_associated_with_executor_atomic().load() && callbacks_in(*g) >= 2) {
       groups.push_back(g);
@@ -257,13 +307,355 @@ void PinnedExecutor::spin()
   for (size_t i = 0; i < last; ++i) {
     threads.emplace_back([this, i]() {
       pin(cpus_[i]);
-      run(i);
+      work(static_cast<uint32_t>(i));
     });
   }
   pin(cpus_[last]);
-  run(last);
+  work(static_cast<uint32_t>(last));
   for (auto & t : threads) {
     t.join();
+  }
+}
+
+#ifdef PLAY_LAUNCH_DISPATCH_BY_WAIT_RESULT
+// rclcpp#2702's `ExecutorImplementation` blocked-entity list, which Jazzy's
+// rclcpp does not have: the ready entities skipped because their mutually
+// exclusive group was in use, oldest first per group, taken before any other
+// entity of the group once it is free. Each skip is recorded in a trace.
+struct PinnedExecutor::Blocked
+{
+  using Entity = std::variant<
+    rclcpp::TimerBase::WeakPtr, rclcpp::SubscriptionBase::WeakPtr, rclcpp::ServiceBase::WeakPtr,
+    rclcpp::ClientBase::WeakPtr, rclcpp::Waitable::WeakPtr>;
+
+  struct Group
+  {
+    rclcpp::CallbackGroup::WeakPtr callback_group;
+    /// Never empty, oldest first.
+    std::deque<Entity> entities;
+  };
+
+  /// True if the entity can run now; else it is remembered as blocked.
+  template <typename EntityT>
+  bool take_or_block(
+    const std::shared_ptr<EntityT> & entity,
+    const rclcpp::CallbackGroup::SharedPtr & callback_group, DispatchTrace * trace, const void * id)
+  {
+    auto group = std::find_if(groups.begin(), groups.end(), [&callback_group](const Group & g) {
+      return same_owner(g.callback_group, callback_group);
+    });
+    auto skip = [&]() {
+      if (trace != nullptr) {
+        trace->record(current_worker(), DispatchEvent::Kind::Skip, id, callback_group.get());
+      }
+    };
+    if (group == groups.end()) {
+      if (callback_group->can_be_taken_from()) {
+        return true;
+      }
+      groups.push_back({callback_group, {std::weak_ptr<EntityT>(entity)}});
+      skip();
+      return false;
+    }
+    auto is_entity = [&entity](const Entity & blocked) {
+      auto weak = std::get_if<std::weak_ptr<EntityT>>(&blocked);
+      // Different entities can have the same owner.
+      return weak && same_owner(*weak, entity) && weak->lock() == entity;
+    };
+    auto & entities = group->entities;
+    // An entity of the same group that was blocked earlier goes first.
+    if (callback_group->can_be_taken_from() && is_entity(entities.front())) {
+      entities.pop_front();
+      if (entities.empty()) {
+        groups.erase(group);
+      }
+      return true;
+    }
+    if (std::none_of(entities.begin(), entities.end(), is_entity)) {
+      entities.push_back(std::weak_ptr<EntityT>(entity));
+      skip();
+    }
+    return false;
+  }
+
+  /// The oldest blocked entity of a group that can be taken from again.
+  bool next_blocked(rclcpp::AnyExecutable & any)
+  {
+    for (auto group = groups.begin(); group != groups.end();) {
+      auto callback_group = group->callback_group.lock();
+      if (!callback_group) {
+        group = groups.erase(group);
+        continue;
+      }
+      if (!callback_group->can_be_taken_from()) {
+        ++group;
+        continue;
+      }
+      bool found = false;
+      while (!found && !group->entities.empty()) {
+        found = std::visit(
+          [&any, &callback_group](const auto & weak) {
+            return set_executable(any, weak.lock(), *callback_group);
+          },
+          group->entities.front());
+        group->entities.pop_front();
+      }
+      if (group->entities.empty()) {
+        group = groups.erase(group);
+      }
+      if (found) {
+        any.callback_group = callback_group;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  template <typename T, typename U>
+  static bool same_owner(const T & lhs, const U & rhs)
+  {
+    std::owner_less<> less;
+    return !less(lhs, rhs) && !less(rhs, lhs);
+  }
+
+  static bool set_executable(
+    rclcpp::AnyExecutable & any, rclcpp::TimerBase::SharedPtr timer, const rclcpp::CallbackGroup &)
+  {
+    if (!timer || !timer->is_ready()) {
+      return false;
+    }
+    any.data = timer->call();
+    if (!any.data) {
+      // The timer was cancelled or reset in the meantime.
+      return false;
+    }
+    any.timer = std::move(timer);
+    return true;
+  }
+
+  static bool set_executable(
+    rclcpp::AnyExecutable & any, rclcpp::SubscriptionBase::SharedPtr subscription,
+    const rclcpp::CallbackGroup &)
+  {
+    any.subscription = std::move(subscription);
+    return any.subscription != nullptr;
+  }
+
+  static bool set_executable(
+    rclcpp::AnyExecutable & any, rclcpp::ServiceBase::SharedPtr service,
+    const rclcpp::CallbackGroup &)
+  {
+    any.service = std::move(service);
+    return any.service != nullptr;
+  }
+
+  static bool set_executable(
+    rclcpp::AnyExecutable & any, rclcpp::ClientBase::SharedPtr client,
+    const rclcpp::CallbackGroup &)
+  {
+    any.client = std::move(client);
+    return any.client != nullptr;
+  }
+
+  static bool set_executable(
+    rclcpp::AnyExecutable & any, rclcpp::Waitable::SharedPtr waitable,
+    const rclcpp::CallbackGroup & callback_group)
+  {
+    // A waitable can be removed from its group without being destroyed.
+    auto is_waitable = [&waitable](const rclcpp::Waitable::SharedPtr & other) {
+      return other == waitable;
+    };
+    if (!waitable || !callback_group.find_waitable_ptrs_if(is_waitable)) {
+      return false;
+    }
+    any.data = waitable->take_data();
+    any.waitable = std::move(waitable);
+    return true;
+  }
+
+  std::list<Group> groups;
+};
+
+// rclcpp#2702's `Executor::get_next_ready_executable`, over Jazzy's wait
+// result. With its #3395 part: a ready entity of a group in use asks for the
+// entities to be collected again, so that the next wait leaves the group out
+// and a level-triggered entity does not wake the waiting worker at once
+// while its group is busy.
+bool PinnedExecutor::next_ready(rclcpp::AnyExecutable & any)
+{
+  if (!fair_) {
+    return get_next_ready_executable(any);
+  }
+  if (!wait_result_.has_value() || wait_result_->kind() != rclcpp::WaitResultKind::Ready) {
+    return false;
+  }
+  DispatchTrace * trace = trace_.load();
+  auto can_be_taken_from = [this, trace](
+                             const auto & entity, const void * id,
+                             const rclcpp::CallbackGroup::SharedPtr & callback_group) {
+    if (!callback_group || !callback_group->can_be_taken_from()) {
+      entities_need_rebuild_.store(true);
+    }
+    return callback_group && blocked_->take_or_block(entity, callback_group, trace, id);
+  };
+  bool valid = false;
+  size_t current_timer_index = 0;
+  while (true) {
+    auto [timer, timer_index] = wait_result_->peek_next_ready_timer(current_timer_index);
+    if (nullptr == timer) {
+      break;
+    }
+    current_timer_index = timer_index;
+    auto entity_iter = current_collection_.timers.find(timer->get_timer_handle().get());
+    if (entity_iter != current_collection_.timers.end()) {
+      auto callback_group = entity_iter->second.callback_group.lock();
+      if (!can_be_taken_from(timer, timer->get_timer_handle().get(), callback_group)) {
+        // A blocked timer runs from the blocked entities, not this result.
+        wait_result_->clear_timer_with_index(current_timer_index);
+        current_timer_index++;
+        continue;
+      }
+      wait_result_->clear_timer_with_index(current_timer_index);
+      any.data = timer->call();
+      if (!any.data) {
+        current_timer_index++;
+        continue;
+      }
+      any.timer = timer;
+      any.callback_group = callback_group;
+      valid = true;
+      break;
+    }
+    current_timer_index++;
+  }
+  if (!valid) {
+    while (auto subscription = wait_result_->next_ready_subscription()) {
+      auto entity_iter =
+        current_collection_.subscriptions.find(subscription->get_subscription_handle().get());
+      if (entity_iter != current_collection_.subscriptions.end()) {
+        auto callback_group = entity_iter->second.callback_group.lock();
+        if (!can_be_taken_from(
+              subscription, subscription->get_subscription_handle().get(), callback_group)) {
+          continue;
+        }
+        any.subscription = subscription;
+        any.callback_group = callback_group;
+        valid = true;
+        break;
+      }
+    }
+  }
+  if (!valid) {
+    while (auto service = wait_result_->next_ready_service()) {
+      auto entity_iter = current_collection_.services.find(service->get_service_handle().get());
+      if (entity_iter != current_collection_.services.end()) {
+        auto callback_group = entity_iter->second.callback_group.lock();
+        if (!can_be_taken_from(service, service->get_service_handle().get(), callback_group)) {
+          continue;
+        }
+        any.service = service;
+        any.callback_group = callback_group;
+        valid = true;
+        break;
+      }
+    }
+  }
+  if (!valid) {
+    while (auto client = wait_result_->next_ready_client()) {
+      auto entity_iter = current_collection_.clients.find(client->get_client_handle().get());
+      if (entity_iter != current_collection_.clients.end()) {
+        auto callback_group = entity_iter->second.callback_group.lock();
+        if (!can_be_taken_from(client, client->get_client_handle().get(), callback_group)) {
+          continue;
+        }
+        any.client = client;
+        any.callback_group = callback_group;
+        valid = true;
+        break;
+      }
+    }
+  }
+  if (!valid) {
+    while (auto waitable = wait_result_->next_ready_waitable()) {
+      auto entity_iter = current_collection_.waitables.find(waitable.get());
+      if (entity_iter != current_collection_.waitables.end()) {
+        auto callback_group = entity_iter->second.callback_group.lock();
+        if (!can_be_taken_from(waitable, waitable.get(), callback_group)) {
+          continue;
+        }
+        any.waitable = waitable;
+        any.callback_group = callback_group;
+        any.data = waitable->take_data();
+        valid = true;
+        break;
+      }
+    }
+  }
+  if (!valid) {
+    valid = blocked_->next_blocked(any);
+  }
+  if (
+    valid && any.callback_group &&
+    any.callback_group->type() == rclcpp::CallbackGroupType::MutuallyExclusive) {
+    any.callback_group->can_be_taken_from().store(false);
+  }
+  return valid;
+}
+#else
+// Humble: the executor's own pick, through the fair memory strategy.
+bool PinnedExecutor::next_ready(rclcpp::AnyExecutable & any)
+{
+  // Unfair, the memory strategy is rclcpp's own.
+  return get_next_ready_executable(any);
+}
+#endif
+
+void PinnedExecutor::record(DispatchEvent::Kind kind, const rclcpp::AnyExecutable * any)
+{
+  DispatchTrace * trace = trace_.load();
+  if (trace != nullptr) {
+    trace->record(
+      tls_worker, kind, any ? entity_of(*any) : nullptr, any ? any->callback_group.get() : nullptr);
+  }
+}
+
+// rclcpp's `MultiThreadedExecutor::run` with its `get_next_executable`
+// written out, so that the pick is the fair one and a trace sees each wait.
+void PinnedExecutor::work(uint32_t worker)
+{
+  tls_worker = worker;
+  while (rclcpp::ok(this->context_) && spinning.load()) {
+    rclcpp::AnyExecutable any;
+    {
+      std::lock_guard<std::mutex> lock(work_mutex_);
+      if (!rclcpp::ok(this->context_) || !spinning.load()) {
+        return;
+      }
+      if (!next_ready(any)) {
+        record(DispatchEvent::Kind::Wait);
+        wait_for_work(std::chrono::nanoseconds(-1));
+        record(DispatchEvent::Kind::Woke);
+        if (!spinning.load() || !next_ready(any)) {
+          continue;
+        }
+      }
+      record(DispatchEvent::Kind::Take, &any);
+    }
+    const bool exclusive = any.callback_group && any.callback_group->type() ==
+                                                   rclcpp::CallbackGroupType::MutuallyExclusive;
+    execute_any_executable(any);
+    record(DispatchEvent::Kind::Done, &any);
+#ifdef PLAY_LAUNCH_DISPATCH_BY_WAIT_RESULT
+    // Humble's `execute_any_executable` triggers it itself.
+    if (exclusive) {
+      interrupt_guard_condition_->trigger();
+    }
+#else
+    (void)exclusive;
+#endif
+    // The run is over: the AnyExecutable's destructor must not mark the
+    // group free again later.
+    any.callback_group.reset();
   }
 }
 
@@ -283,7 +675,9 @@ std::shared_ptr<rclcpp::Executor> make_pinned_executor()
     std::fflush(stderr);
     std::_Exit(78);
   }
-  return std::make_shared<PinnedExecutor>(*cpus);
+  const char * groups = std::getenv(kExecutorGroupsEnv);
+  return std::make_shared<PinnedExecutor>(
+    *cpus, groups != nullptr && std::string(groups) == "pool");
 }
 
 }  // namespace play_launch_container
