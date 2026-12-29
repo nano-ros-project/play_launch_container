@@ -31,6 +31,9 @@ struct DispatchEvent
     /// `entity` was ready, its `group` in use: it was remembered to run first
     /// once the group is free.
     Skip,
+    /// `entity` was released: a message to it was published, as a test that
+    /// drives the workload records it. The executor never records it.
+    Release,
   };
   int64_t ns;
   uint32_t worker;

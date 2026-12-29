@@ -18,11 +18,13 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <set>
 #include <string>
 #include <thread>
@@ -81,6 +83,8 @@ const char * kind_name(Kind k)
       return "done";
     case Kind::Skip:
       return "skip";
+    case Kind::Release:
+      return "release";
   }
   return "?";
 }
@@ -145,6 +149,7 @@ std::chrono::nanoseconds longest_idle_with_a_free_group(
         busy[e.group] -= 1;
         break;
       case Kind::Skip:
+      case Kind::Release:
         break;
     }
     const bool is = !waiting.empty() && any_free();
@@ -327,5 +332,193 @@ TEST_F(FairDispatch, NoWorkerWaitsWhileAGroupIsFreeAndWakesAreBounded)
   EXPECT_LT(idle, 2ms) << "a worker waited " << idle.count() << " ns with a group free";
   const auto w = wakes(events);
   EXPECT_GT(w.taken, 250u);
+  EXPECT_LE(w.woke, 3 * w.taken + 1) << w.woke << " wakes for " << w.taken << " runs";
+}
+
+namespace
+{
+/// What a run of released jobs shows of a waiting worker and the jobs it
+/// could have started. Jobs are matched to takes in order per entity, and a
+/// job is startable while its group is free.
+struct Startable
+{
+  /// #172's instant form: the longest stretch in which some worker waited
+  /// and some job was startable.
+  std::chrono::nanoseconds stretch{0};
+  /// #208's per-worker take, for groups of one: the longest a job of a group
+  /// of one had been startable (released, and its callback's previous run
+  /// over) while a worker waited and it was not taken.
+  std::chrono::nanoseconds age{0};
+};
+
+Startable startable(const std::vector<DispatchEvent> & events)
+{
+  std::map<const void *, std::vector<int64_t>> released;
+  std::map<const void *, size_t> taken;
+  std::map<const void *, const void *> group_of;
+  std::map<const void *, std::set<const void *>> members;
+  std::map<const void *, int> busy;
+  std::map<const void *, int64_t> freed;
+  std::set<uint32_t> waiting;
+  int64_t since = -1;
+  Startable out;
+  auto any_startable = [&]() {
+    for (const auto & [entity, times] : released) {
+      if (taken[entity] < times.size() && busy[group_of[entity]] == 0) {
+        return true;
+      }
+    }
+    return false;
+  };
+  for (const auto & e : events) {
+    if (!waiting.empty()) {
+      for (const auto & [entity, times] : released) {
+        const size_t next = taken[entity];
+        const void * g = group_of[entity];
+        if (next < times.size() && members[g].size() == 1 && busy[g] == 0) {
+          const int64_t ready = std::max(times[next], freed[g]);
+          out.age = std::max(out.age, std::chrono::nanoseconds(e.ns - ready));
+        }
+      }
+    }
+    switch (e.kind) {
+      case Kind::Release:
+        released[e.entity].push_back(e.ns);
+        group_of[e.entity] = e.group;
+        members[e.group].insert(e.entity);
+        break;
+      case Kind::Wait:
+        waiting.insert(e.worker);
+        break;
+      case Kind::Woke:
+        waiting.erase(e.worker);
+        break;
+      case Kind::Take:
+        busy[e.group] += 1;
+        if (released.count(e.entity) != 0) {
+          taken[e.entity] += 1;
+        }
+        break;
+      case Kind::Done:
+        busy[e.group] -= 1;
+        freed[e.group] = e.ns;
+        break;
+      case Kind::Skip:
+        break;
+    }
+    const bool now = !waiting.empty() && any_startable();
+    if (now && since < 0) {
+      since = e.ns;
+    } else if (!now && since >= 0) {
+      out.stretch = std::max(out.stretch, std::chrono::nanoseconds(e.ns - since));
+      since = -1;
+    }
+  }
+  return out;
+}
+}  // namespace
+
+/// Jobs with release times, for the replay play_launch pins the rule with
+/// (ros-contract #172, #208): six subscriptions on two pinned workers, four
+/// of them in groups of one and two sharing a group, each sent messages at
+/// random gaps from a seeded generator, each callback computing for a random
+/// time. Every message is taken, and no worker waits while a message of a
+/// free group waits, past a tolerance for this unprivileged host (the take a
+/// case states is the host's figure, never this one).
+TEST_F(FairDispatch, AWaitingWorkerLeavesNoStartableJobWaiting)
+{
+  const auto cpus = two_cpus();
+  ASSERT_EQ(cpus.size(), 2u) << "needs two CPUs";
+  auto exec = std::make_shared<PinnedExecutor>(cpus, true, true);
+  DispatchTrace trace;
+  auto node = std::make_shared<rclcpp::Node>("replay_jobs");
+  auto shared = node->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+  constexpr int kTopics = 6;
+  constexpr int kMessages = 60;
+  std::vector<rclcpp::Subscription<std_msgs::msg::Empty>::SharedPtr> subs;
+  std::vector<rclcpp::CallbackGroup::SharedPtr> groups;
+  std::atomic<int> handled{0};
+  std::mt19937 costs(7);
+  std::mutex costs_mutex;
+  // When the middleware had each message, on the system clock: the job's
+  // release as the executor can see it. A publish's own time would add the
+  // middleware's delivery, which is no part of the dispatch.
+  std::vector<std::pair<int, int64_t>> arrivals;
+  std::mutex arrivals_mutex;
+  for (int i = 0; i < kTopics; ++i) {
+    groups.push_back(
+      i < 4 ? node->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive) : shared);
+    rclcpp::SubscriptionOptions options;
+    options.callback_group = groups.back();
+    subs.push_back(node->create_subscription<std_msgs::msg::Empty>(
+      "replay_" + std::to_string(i), rclcpp::QoS(kMessages).reliable(),
+      [&, i](std_msgs::msg::Empty::ConstSharedPtr, const rclcpp::MessageInfo & info) {
+        {
+          std::lock_guard<std::mutex> lock(arrivals_mutex);
+          arrivals.emplace_back(i, info.get_rmw_message_info().received_timestamp);
+        }
+        std::chrono::microseconds cost;
+        {
+          std::lock_guard<std::mutex> lock(costs_mutex);
+          cost = std::chrono::microseconds(500 + costs() % 3000);
+        }
+        burn(cost);
+        handled++;
+      },
+      options));
+  }
+  auto talker = std::make_shared<rclcpp::Node>("replay_talker");
+  std::vector<rclcpp::Publisher<std_msgs::msg::Empty>::SharedPtr> pubs;
+  for (int i = 0; i < kTopics; ++i) {
+    pubs.push_back(talker->create_publisher<std_msgs::msg::Empty>(
+      "replay_" + std::to_string(i), rclcpp::QoS(kMessages).reliable()));
+  }
+  exec->add_node(node);
+  exec->set_trace(&trace);
+  std::thread spinner([&]() { exec->spin(); });
+  // Let discovery match every pair before the first message.
+  std::this_thread::sleep_for(1s);
+  std::mt19937 gaps(11);
+  for (int m = 0; m < kTopics * kMessages; ++m) {
+    const int i = static_cast<int>(gaps() % kTopics);
+    pubs[i]->publish(std_msgs::msg::Empty());
+    std::this_thread::sleep_for(std::chrono::microseconds(200 + gaps() % 2000));
+  }
+  for (int i = 0; i < 300 && handled < kTopics * kMessages; ++i) {
+    std::this_thread::sleep_for(10ms);
+  }
+  exec->cancel();
+  spinner.join();
+  exec->set_trace(nullptr);
+  // The releases, on the trace's clock, in among its events.
+  const int64_t offset = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::system_clock::now().time_since_epoch() -
+                           std::chrono::steady_clock::now().time_since_epoch())
+                           .count();
+  auto events = trace.events();
+  for (const auto & [i, at] : arrivals) {
+    events.push_back(
+      {at - offset, 0, Kind::Release, subs[i]->get_subscription_handle().get(), groups[i].get()});
+  }
+  std::stable_sort(
+    events.begin(), events.end(), [](const auto & a, const auto & b) { return a.ns < b.ns; });
+  dump("replay_jobs", events);
+  ASSERT_EQ(arrivals.size(), static_cast<size_t>(kTopics * kMessages));
+  EXPECT_EQ(handled.load(), kTopics * kMessages);
+  const auto seen = startable(events);
+  // The stretch holds the middleware's delivery from its reception to the
+  // waiting worker's return, unprivileged and unpinned here: up to about
+  // 3 ms on a quiet host. A dispatch that sleeps through a ready entity
+  // waits for its next arrival or its group's next end instead, tens of ms
+  // in this workload.
+  EXPECT_LT(seen.stretch, 5ms) << "a worker waited " << seen.stretch.count()
+                               << " ns while a job was startable";
+  // Not asserted: how old a startable job of a group of one was while a
+  // worker waited. A job that came while every worker was busy is as old as
+  // that, so this is no property of the dispatch (ros-contract #208).
+  std::fprintf(
+    stderr, "replay_jobs: stretch %lld ns, age %lld ns\n",
+    static_cast<long long>(seen.stretch.count()), static_cast<long long>(seen.age.count()));
+  const auto w = wakes(events);
   EXPECT_LE(w.woke, 3 * w.taken + 1) << w.woke << " wakes for " << w.taken << " runs";
 }
