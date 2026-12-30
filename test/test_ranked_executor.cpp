@@ -3,12 +3,14 @@
 
 #include <dlfcn.h>
 #include <gtest/gtest.h>
+#include <sched.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -37,6 +39,38 @@ extern "C" rmw_ret_t rmw_wait(
     std::this_thread::sleep_for(std::chrono::nanoseconds(held_up_ns));
   }
   return real(subscriptions, guards, services, clients, events, set, timeout);
+}
+
+// The policy the executor reads for its own thread, where a test states one
+// (-1: the real one), and what that thread did: each yield and each callback,
+// in order. A yield only counts on the thread that spins (`spinner`).
+static std::atomic<int> stated_policy{-1};
+static std::mutex trace_mutex;
+static std::vector<std::string> * trace = nullptr;
+static std::thread::id spinner;
+
+static void note(const std::string & what)
+{
+  std::lock_guard<std::mutex> lock(trace_mutex);
+  if (trace != nullptr && std::this_thread::get_id() == spinner) {
+    trace->push_back(what);
+  }
+}
+
+extern "C" int sched_getscheduler(pid_t pid)
+{
+  static const auto real =
+    reinterpret_cast<decltype(&sched_getscheduler)>(dlsym(RTLD_NEXT, "sched_getscheduler"));
+  const int stated = stated_policy;
+  return stated >= 0 && pid == 0 ? stated : real(pid);
+}
+
+extern "C" int sched_yield()
+{
+  static const auto real =
+    reinterpret_cast<decltype(&sched_yield)>(dlsym(RTLD_NEXT, "sched_yield"));
+  note("yield");
+  return real();
 }
 
 class Ranked : public ::testing::Test
@@ -98,6 +132,7 @@ static std::vector<std::string> order(rclcpp::Executor & exec, bool intra_proces
   int high = 0;
   auto start = node->create_subscription<Message>("/start", 10, [&](Message::UniquePtr) {
     ran.push_back("start");
+    note("start");
     send(1);
     send(1);
     send(2);
@@ -105,12 +140,14 @@ static std::vector<std::string> order(rclcpp::Executor & exec, bool intra_proces
   });
   auto low = node->create_subscription<Message>("/low", 10, [&](Message::UniquePtr) {
     ran.push_back("low");
+    note("low");
     if (ran.size() >= 5) {
       exec.cancel();
     }
   });
   auto top = node->create_subscription<Message>("/high", 10, [&](Message::UniquePtr) {
     ran.push_back("high");
+    note("high");
     if (++high == 1) {
       send(2);
       std::this_thread::sleep_for(50ms);
@@ -154,6 +191,52 @@ TEST_F(Ranked, messages_within_the_process_follow_the_ranks_too)
   RankedExecutor exec(ranks(kOrder));
   const std::vector<std::string> want{"start", "high", "high", "low", "low"};
   EXPECT_EQ(order(exec, true), want);
+}
+
+// What a tie on a CPU rests on (play_launch #234): under SCHED_FIFO and
+// SCHED_RR the executor yields before each look, so a ready thread of its own
+// priority runs before its next callback. Each callback is preceded by a yield
+// since the one before. Under SCHED_DEADLINE, where a yield gives up the
+// budget, and SCHED_OTHER it does not yield.
+TEST_F(Ranked, it_yields_to_its_equals_before_each_look)
+{
+  const auto run = [](int policy) {
+    std::vector<std::string> seen;
+    stated_policy = policy;
+    spinner = std::this_thread::get_id();
+    {
+      std::lock_guard<std::mutex> lock(trace_mutex);
+      trace = &seen;
+    }
+    RankedExecutor exec(ranks(kOrder));
+    const auto ran = order(exec, false);
+    {
+      std::lock_guard<std::mutex> lock(trace_mutex);
+      trace = nullptr;
+    }
+    stated_policy = -1;
+    EXPECT_EQ(ran.size(), 5u);
+    return seen;
+  };
+  for (const int policy : {SCHED_FIFO, SCHED_RR}) {
+    const auto seen = run(policy);
+    bool yielded = false;
+    size_t callbacks = 0;
+    for (const auto & e : seen) {
+      if (e == "yield") {
+        yielded = true;
+        continue;
+      }
+      EXPECT_TRUE(yielded) << e << " ran with no yield since the callback before";
+      yielded = false;
+      ++callbacks;
+    }
+    EXPECT_EQ(callbacks, 5u) << "policy " << policy;
+  }
+  for (const int policy : {SCHED_DEADLINE, SCHED_OTHER}) {
+    const auto seen = run(policy);
+    EXPECT_EQ(std::count(seen.begin(), seen.end(), "yield"), 0) << "policy " << policy;
+  }
 }
 
 // The control. Which of the two comes first differs between distributions, but
