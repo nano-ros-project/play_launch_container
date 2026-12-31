@@ -73,6 +73,18 @@ extern "C" int sched_yield()
   return real();
 }
 
+// What the executor announced to the interceptor, by the thread that spins:
+// 1 as it starts, 0 as it stops (play_launch #661). Found by `dlsym`, so the
+// test executable exports it (ENABLE_EXPORTS).
+static std::vector<int> announced;
+extern "C" void play_launch_interception_ranked_thread(int on)
+{
+  std::lock_guard<std::mutex> lock(trace_mutex);
+  if (std::this_thread::get_id() == spinner) {
+    announced.push_back(on);
+  }
+}
+
 class Ranked : public ::testing::Test
 {
 protected:
@@ -237,6 +249,23 @@ TEST_F(Ranked, it_yields_to_its_equals_before_each_look)
     const auto seen = run(policy);
     EXPECT_EQ(std::count(seen.begin(), seen.end(), "yield"), 0) << "policy " << policy;
   }
+}
+
+// The thread that runs the ranked loop says so to play_launch's interceptor as
+// it starts and as it stops (play_launch #661): the yield is checked on those
+// threads only, since a process's other executors wait without one.
+TEST_F(Ranked, it_announces_its_thread_to_the_interceptor)
+{
+  spinner = std::this_thread::get_id();
+  {
+    std::lock_guard<std::mutex> lock(trace_mutex);
+    announced.clear();
+  }
+  RankedExecutor exec(ranks(kOrder));
+  const auto ran = order(exec, false);
+  EXPECT_EQ(ran.size(), 5u);
+  std::lock_guard<std::mutex> lock(trace_mutex);
+  EXPECT_EQ(announced, (std::vector<int>{1, 0}));
 }
 
 // The control. Which of the two comes first differs between distributions, but

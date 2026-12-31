@@ -78,6 +78,8 @@ if(BUILD_TESTING)
     ament_add_gtest(test_ranked_executor test/test_ranked_executor.cpp)
     if(TARGET test_ranked_executor)
       target_link_libraries(test_ranked_executor observable_component_manager)
+      # For the interceptor's announcement it finds by `dlsym` (play_launch #661).
+      set_target_properties(test_ranked_executor PROPERTIES ENABLE_EXPORTS ON)
     endif()
   endif()
 endif()
