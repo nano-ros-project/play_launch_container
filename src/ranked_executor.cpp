@@ -3,6 +3,7 @@
 
 #include "play_launch_container/ranked_executor.hpp"
 
+#include <dlfcn.h>
 #include <pthread.h>
 #include <sched.h>
 #include <sys/timerfd.h>
@@ -58,6 +59,20 @@ void let_equals_run()
   const int policy = sched_getscheduler(0) & ~SCHED_RESET_ON_FORK;
   if (policy == SCHED_FIFO || policy == SCHED_RR) {
     sched_yield();
+  }
+}
+
+// Tells play_launch's interceptor, where it is loaded, that this thread runs
+// the ranked loop from now (`on` 1) or no longer (0): it checks that each look
+// here follows a yield, on these threads and no others (play_launch #661).
+// Found by name, so that without the interceptor this costs one lookup.
+void announce_ranked_thread(int on)
+{
+  using Announce = void (*)(int);
+  static const auto announce =
+    reinterpret_cast<Announce>(dlsym(RTLD_DEFAULT, "play_launch_interception_ranked_thread"));
+  if (announce != nullptr) {
+    announce(on);
   }
 }
 
@@ -467,7 +482,9 @@ void RankedExecutor::spin()
   if (spinning.exchange(true)) {
     throw std::runtime_error("spin() called while already spinning");
   }
-  RCPPUTILS_SCOPE_EXIT(this->spinning.store(false); cancel_done(*this, 0););
+  announce_ranked_thread(1);
+  RCPPUTILS_SCOPE_EXIT(announce_ranked_thread(0); this->spinning.store(false);
+                       cancel_done(*this, 0););
 
   bool changed = true;
   std::vector<Held> held;

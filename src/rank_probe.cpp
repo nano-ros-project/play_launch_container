@@ -6,6 +6,7 @@
 #include <chrono>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "rcl_interfaces/msg/log.hpp"
@@ -19,7 +20,10 @@ namespace play_launch_container
 /// message and three kinds of bulk ones, which cost 8 ms of CPU time each, and
 /// answers the urgent one on `/probe/done` with its stamp. The urgent
 /// subscription is created last, which is last in rclcpp's own order. The
-/// source sends them at rates whose phases drift.
+/// source sends them at rates whose phases drift. With `own_executor`, it
+/// also spins an executor of its own on a thread of its own, which waits
+/// without yielding: what play_launch's yield monitor must not judge, since
+/// only the ranked executor's threads announce themselves (play_launch #661).
 class RankProbe : public rclcpp::Node
 {
   using Message = rcl_interfaces::msg::Log;
@@ -36,6 +40,14 @@ public:
       send("/probe/urgent", 47.0);
       return;
     }
+    if (declare_parameter("own_executor", false)) {
+      own_node_ = std::make_shared<rclcpp::Node>(
+        "rank_probe_own", rclcpp::NodeOptions().start_parameter_event_publisher(false));
+      own_timer_ = own_node_->create_wall_timer(std::chrono::milliseconds(5), [] {});
+      own_executor_ = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
+      own_executor_->add_node(own_node_);
+      own_thread_ = std::thread([exec = own_executor_] { exec->spin(); });
+    }
     done_ = create_publisher<Message>("/probe/done", 10);
     for (const auto & [topic, rate] : bulk) {
       (void)rate;
@@ -47,6 +59,14 @@ public:
         burn_ms(1.0);
         done_->publish(*m);
       }));
+  }
+
+  ~RankProbe() override
+  {
+    if (own_executor_) {
+      own_executor_->cancel();
+      own_thread_.join();
+    }
   }
 
 private:
@@ -75,6 +95,10 @@ private:
   rclcpp::Publisher<Message>::SharedPtr done_;
   std::vector<rclcpp::SubscriptionBase::SharedPtr> subscriptions_;
   std::vector<rclcpp::TimerBase::SharedPtr> timers_;
+  rclcpp::Node::SharedPtr own_node_;
+  rclcpp::TimerBase::SharedPtr own_timer_;
+  std::shared_ptr<rclcpp::executors::SingleThreadedExecutor> own_executor_;
+  std::thread own_thread_;
 };
 
 }  // namespace play_launch_container
